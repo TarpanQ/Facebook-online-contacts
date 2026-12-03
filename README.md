@@ -9,6 +9,6 @@ Meta has removed the online contacts right soidebar to replace it by ads.
 
 ## Fonctionnement
 
-- Masque le bloc « Sponsorisé » de la colonne de droite.
-- Injecte en haut de cette colonne un panneau **Contacts** (bouton `+`, ou menu Tampermonkey « Ajouter un contact »). Chaque contact ouvre la conversation Messenger correspondante.
+- Remonte le bloc « Anniversaires » au-dessus du bloc « Sponsorisé », puis masque ce dernier (option `hideSponsored`).
+- Injecte un panneau **Contacts** sous « Anniversaires » et au-dessus de « Sponsorisé » (bouton `+`, ou menu Tampermonkey « Ajouter un contact »). Chaque contact ouvre la conversation Messenger correspondante.
 - Un `MutationObserver` réapplique les modifications, Facebook étant une application monopage.

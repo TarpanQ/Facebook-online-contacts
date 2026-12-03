@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Facebook Online Contacts
 // @namespace    https://github.com/TarpanQ/Facebook-online-contacts
-// @version      0.1.0
+// @version      0.2.0
 // @description  Modifie à la volée la page facebook.com : masque les pubs de la colonne de droite et y réinjecte un panneau "Contacts".
 // @match        https://www.facebook.com/*
 // @run-at       document-idle
@@ -26,6 +26,9 @@
 
   // Libellés possibles du bloc pub selon la langue de l'interface.
   const SPONSORED_LABELS = ['Sponsorisé', 'Sponsored', 'Gesponsert', 'Patrocinado', 'Sponsorizzato'];
+
+  // Libellés du bloc anniversaires.
+  const BIRTHDAY_LABELS = ['Anniversaires', 'Birthdays', 'Geburtstage', 'Cumpleaños', 'Compleanni', 'Aniversários'];
 
   const PANEL_ID = 'foc-contacts-panel';
   const STORE_KEY = 'foc_contacts';
@@ -111,26 +114,66 @@
   // ---------------------------------------------------------------------------
   const getRightRail = () => document.querySelector('div[role="complementary"]');
 
-  function hideSponsored(rail) {
-    // Les titres de section de la colonne de droite sont des <h3>/<span>.
-    // On remonte du titre "Sponsorisé" jusqu'au bloc enfant direct de la colonne.
-    rail.querySelectorAll('h3, span').forEach((el) => {
-      if (!SPONSORED_LABELS.includes(el.textContent.trim())) return;
-      let block = el;
-      while (block.parentElement && block.parentElement !== rail &&
-             block.parentElement.children.length === 1) {
-        block = block.parentElement;
+  // Cherche le titre d'une section de la colonne (hors de notre panneau).
+  function findHeading(rail, labels) {
+    for (const el of rail.querySelectorAll('h2, h3, h4, span')) {
+      if (el.closest(`#${PANEL_ID}`)) continue;
+      if (labels.includes(el.textContent.trim())) return el;
+    }
+    return null;
+  }
+
+  // Remonte d'un titre jusqu'au bloc de sa section : on suit les ancêtres à
+  // enfant unique, puis on monte d'un cran (le titre et le contenu sont frères).
+  function sectionOf(heading, rail) {
+    let block = heading;
+    while (block.parentElement && block.parentElement !== rail &&
+           block.parentElement.children.length === 1) {
+      block = block.parentElement;
+    }
+    if (block.parentElement && block.parentElement !== rail &&
+        !block.parentElement.querySelector(`#${PANEL_ID}`)) {
+      block = block.parentElement;
+    }
+    return block;
+  }
+
+  const commonAncestor = (a, b) => { let x = a; while (x && !x.contains(b)) x = x.parentElement; return x; };
+  const childOf = (el, ancestor) => { while (el.parentElement !== ancestor) el = el.parentElement; return el; };
+
+  // Ordre voulu dans la colonne : Anniversaires, Contacts, Sponsorisé.
+  function arrangeRail(rail) {
+    const spH = findHeading(rail, SPONSORED_LABELS);
+    const bdH = findHeading(rail, BIRTHDAY_LABELS);
+    let sp = null, bd = null;
+    if (spH && bdH) {
+      // Les deux sections existent : elles sont enfants de leur ancêtre commun.
+      const container = commonAncestor(spH, bdH);
+      sp = childOf(spH, container);
+      bd = childOf(bdH, container);
+      // Si Sponsorisé est avant Anniversaires, on remonte Anniversaires.
+      if (bd.compareDocumentPosition(sp) & Node.DOCUMENT_POSITION_PRECEDING) {
+        container.insertBefore(bd, sp);
+        log('Anniversaires remonté au-dessus de Sponsorisé');
       }
-      // Le titre et les pubs sont frères : on masque leur conteneur de section.
-      if (block.parentElement && block.parentElement !== rail &&
-          !block.parentElement.querySelector(`#${PANEL_ID}`)) {
-        block = block.parentElement;
-      }
-      if (block.style.display !== 'none') {
-        block.style.display = 'none';
-        log('Bloc sponsorisé masqué', block);
-      }
-    });
+    } else if (spH) {
+      sp = sectionOf(spH, rail);
+    } else if (bdH) {
+      bd = sectionOf(bdH, rail);
+    }
+
+    if (CONFIG.hideSponsored && sp && sp.style.display !== 'none') {
+      sp.style.display = 'none';
+      log('Bloc sponsorisé masqué', sp);
+    }
+
+    const panel = document.getElementById(PANEL_ID);
+    if (!panel) return;
+    if (bd) {
+      if (bd.nextElementSibling !== panel) bd.after(panel);
+    } else if (sp) {
+      if (sp.previousElementSibling !== panel) sp.before(panel);
+    }
   }
 
   function renderPanel(force = false) {
@@ -191,8 +234,8 @@
   function apply() {
     const rail = getRightRail();
     if (!rail) return;
-    if (CONFIG.hideSponsored) hideSponsored(rail);
     if (CONFIG.showContactsPanel) renderPanel();
+    arrangeRail(rail);
   }
 
   // ---------------------------------------------------------------------------
