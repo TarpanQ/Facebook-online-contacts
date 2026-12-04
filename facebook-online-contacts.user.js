@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Facebook Online Contacts
 // @namespace    https://github.com/TarpanQ/Facebook-online-contacts
-// @version      0.3.1
+// @version      0.3.2
 // @description  Modifie à la volée la page facebook.com : masque les pubs de la colonne de droite et y réinjecte un panneau "Contacts" avec le statut en ligne.
 // @match        https://www.facebook.com/*
 // @run-at       document-start
@@ -51,11 +51,12 @@
   const presence = new Map();           // uid -> { active: bool, lastActive: ms|null, seenAt: ms }
   const presenceStats = {
     hookedAt: new Date().toISOString(),
-    sockets: [],                        // { host, path, binary, text }
-    topics: new Map(),                  // nom du topic MQTT -> { count, sample }
+    sockets: [],                        // voir hookWebSocket
+    topics: new Map(),                  // "chemin topic" -> { count, sample }
     frames: 0, updates: 0,
     formats: { json: 0, zlib: 0, unknown: 0 },
     unknownSample: '',
+    snippets: [],                       // extraits autour des mots-clés de présence
     errors: [],
   };
   let presenceRerender = null;
@@ -67,6 +68,27 @@
   };
 
   const hex = (bytes, n = 24) => Array.from(bytes.subarray(0, n), (b) => b.toString(16).padStart(2, '0')).join(' ');
+  const latin1 = new TextDecoder('latin1');
+  // Ne garde que le texte lisible d'une trame binaire (les octets non imprimables deviennent "·").
+  const printable = (bytes, max = 200) =>
+    latin1.decode(bytes.subarray(0, max * 2)).replace(/[^\x20-\x7e]+/g, '·').slice(0, max);
+
+  // Mots-clés qui trahissent des données de présence, quel que soit le format.
+  const PRESENCE_WORDS = /presence|last_?active|active_?status|is_?active|active_?now|online_?status|availability/i;
+  const SOCKET_LABEL = (s) => s.path.replace(/^\/ws\//, '');
+
+  function scanKeywords(sock, text, origin) {
+    const re = new RegExp(PRESENCE_WORDS.source, 'gi');
+    let m, n = 0;
+    while ((m = re.exec(text)) && n < 3) {
+      n++;
+      sock.hits++;
+      if (presenceStats.snippets.length < 25) {
+        const from = Math.max(0, m.index - 120);
+        presenceStats.snippets.push(`[${SOCKET_LABEL(sock)}${origin}] …${text.slice(from, m.index + 180).replace(/[^\x20-\x7e]+/g, '·')}…`);
+      }
+    }
+  }
 
   // Les entrées de présence ont connu plusieurs formats : on accepte les clés
   // courtes (u/p/l) et longues (userId/presence/lastActive…).
@@ -101,46 +123,81 @@
   const utf8 = new TextDecoder();
   const PRESENCE_TOPICS = /presence/i;  // /orca_presence, /presence, …
 
+  const inflate = (bytes) => new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))).text();
+
   function decodePayload(payload) {
     if (payload[0] === 0x7b /* { */ || payload[0] === 0x5b /* [ */) {
       presenceStats.formats.json++;
       handlePresencePayload(utf8.decode(payload));
     } else if (payload[0] === 0x78 && typeof DecompressionStream === 'function') {
       presenceStats.formats.zlib++;
-      new Response(new Blob([payload]).stream().pipeThrough(new DecompressionStream('deflate')))
-        .text().then(handlePresencePayload).catch((err) => noteError('zlib', err));
+      inflate(payload).then(handlePresencePayload).catch((err) => noteError('zlib', err));
     } else {
       presenceStats.formats.unknown++;
       if (!presenceStats.unknownSample) presenceStats.unknownSample = hex(payload);
     }
   }
 
-  // Décode les paquets MQTT (un message WebSocket peut en regrouper plusieurs).
-  function parseMqttFrames(buf) {
-    const bytes = new Uint8Array(buf);
+  const isTopic = (s) => s.length > 0 && s.length < 200 && /^[\x21-\x7e]+$/.test(s);
+
+  // Décode les paquets MQTT d'une connexion. Un paquet peut être coupé sur
+  // plusieurs messages WebSocket : le reste est gardé pour le message suivant.
+  function parseMqtt(sock, chunk) {
+    let bytes = chunk;
+    if (sock.buf) { bytes = new Uint8Array(sock.buf.length + chunk.length); bytes.set(sock.buf); bytes.set(chunk, sock.buf.length); }
+    sock.buf = null;
     let i = 0;
     while (i < bytes.length) {
+      const start = i;
       const header = bytes[i++];
-      let len = 0, mult = 1, b;
-      do { b = bytes[i++]; len += (b & 0x7f) * mult; mult *= 128; } while (b & 0x80 && i < bytes.length);
+      const type = header >> 4;
+      if (type < 1 || type > 14) { sock.mqtt = false; return; }
+      let len = 0, mult = 1, b, ok = false;
+      for (let k = 0; k < 4 && i < bytes.length; k++) {
+        b = bytes[i++]; len += (b & 0x7f) * mult; mult *= 128;
+        if (!(b & 0x80)) { ok = true; break; }
+      }
+      if (!ok || i + len > bytes.length) {
+        if (bytes.length - start > 4 * 1024 * 1024) { sock.mqtt = false; return; }
+        sock.buf = bytes.slice(start);         // paquet incomplet : on attend la suite
+        return;
+      }
       const end = i + len;
-      if (end > bytes.length) return;
-      if ((header >> 4) === 3) { // PUBLISH
+      sock.packets++;
+      if (type === 3) { // PUBLISH
         const qos = (header >> 1) & 3;
         const tlen = (bytes[i] << 8) | bytes[i + 1];
         const topic = utf8.decode(bytes.subarray(i + 2, i + 2 + tlen));
-        const p = i + 2 + tlen + (qos ? 2 : 0);
-        const payload = bytes.subarray(p, end);
-        const t = presenceStats.topics.get(topic) || { count: 0, sample: hex(payload, 12) };
+        if (!isTopic(topic)) { sock.mqtt = false; return; }
+        sock.mqtt = true;
+        const payload = bytes.subarray(i + 2 + tlen + (qos ? 2 : 0), end);
+        const key = `${SOCKET_LABEL(sock)} ${topic}`;
+        const t = presenceStats.topics.get(key) || { count: 0, sample: printable(payload, 60) };
         t.count++;
-        presenceStats.topics.set(topic, t);
+        presenceStats.topics.set(key, t);
         if (PRESENCE_TOPICS.test(topic)) {
           presenceStats.frames++;
           decodePayload(payload);
+        } else if (payload[0] === 0x78 && sock.inflated < 100 && typeof DecompressionStream === 'function') {
+          // Charge utile compressée d'un autre topic : on y cherche aussi les mots-clés.
+          sock.inflated++;
+          inflate(payload).then((txt) => scanKeywords(sock, txt, ` ${topic} zlib`)).catch(() => {});
         }
       }
       i = end;
     }
+  }
+
+  function onBinary(sock, bytes) {
+    sock.binary++;
+    sock.bytes += bytes.length;
+    const lightspeed = /lightspeed/.test(sock.path);
+    // Échantillons bruts des connexions autres que la messagerie (où passent les messages privés).
+    if (!lightspeed && sock.samples.length < 8) {
+      sock.samples.push(`#${sock.binary} ${bytes.length} o | ${hex(bytes, 16)} | ${printable(bytes, 160)}`);
+    }
+    scanKeywords(sock, latin1.decode(bytes), '');
+    if (sock.mqtt !== false) parseMqtt(sock, bytes);
   }
 
   // ev.data peut venir d'un autre contexte JS que celui du script (bac à sable
@@ -151,9 +208,14 @@
     const d = ev.data;
     try {
       const k = kindOf(d);
-      if (k === 'ArrayBuffer') { sock.binary++; parseMqttFrames(d); }
-      else if (k === 'Blob') { sock.binary++; d.arrayBuffer().then(parseMqttFrames).catch((err) => noteError('Blob', err)); }
-      else sock.text++;
+      if (k === 'ArrayBuffer') onBinary(sock, new Uint8Array(d));
+      else if (k === 'Blob') d.arrayBuffer().then((ab) => onBinary(sock, new Uint8Array(ab))).catch((err) => noteError('Blob', err));
+      else {
+        sock.text++;
+        const s = String(d);
+        if (sock.samples.length < 8) sock.samples.push(`texte : ${s.slice(0, 160)}`);
+        scanKeywords(sock, s, ' texte');
+      }
     } catch (err) { noteError('Trame', err); }
   }
 
@@ -165,9 +227,13 @@
       const ws = protocols === undefined ? new Native(url) : new Native(url, protocols);
       try {
         const u = new URL(String(url), location.href);
-        const sock = { host: u.host, path: u.pathname, binary: 0, text: 0 };
+        const sock = {
+          host: u.host, path: u.pathname, openedAt: Date.now(),
+          binary: 0, text: 0, bytes: 0, packets: 0, hits: 0, inflated: 0,
+          mqtt: null, buf: null, samples: [],
+        };
         presenceStats.sockets.push(sock);
-        // On écoute toutes les connexions : seules les trames MQTT binaires sont lues.
+        // On écoute toutes les connexions : les trames MQTT sont décodées, les autres seulement échantillonnées.
         ws.addEventListener('message', (ev) => onSocketMessage(sock, ev));
         log('WebSocket intercepté', u.host + u.pathname);
       } catch (err) { noteError('Hook', err); }
@@ -180,11 +246,15 @@
   })();
 
   function presenceReport() {
+    const cut = (s, n = 300) => (s.length > n ? s.slice(0, n) + '…' : s);
+    const mqttLabel = (s) => (s.mqtt === true ? 'MQTT' : s.mqtt === false ? 'pas MQTT' : 'MQTT ?');
+    const sockets = presenceStats.sockets.map((s) =>
+      `  ${s.host}${s.path} : ${mqttLabel(s)}, binaire ${s.binary} (${Math.round(s.bytes / 1024)} Ko, ${s.packets} paquets), texte ${s.text}, mots-clés ${s.hits}`);
     const topics = [...presenceStats.topics.entries()]
-      .sort((a, b) => b[1].count - a[1].count)
-      .map(([name, t]) => `  ${name} × ${t.count}  [${t.sample}]`);
-    const sockets = presenceStats.sockets
-      .map((s) => `  ${s.host}${s.path} (binaire ${s.binary}, texte ${s.text})`);
+      .sort((a, b) => b[1].count - a[1].count).slice(0, 60)
+      .map(([name, t]) => cut(`  ${name} × ${t.count}  [${t.sample}]`, 200));
+    const samples = presenceStats.sockets.filter((s) => s.samples.length)
+      .flatMap((s) => [`  ${s.path} :`, ...s.samples.map((x) => cut(`    ${x}`))]);
     const contacts = loadContacts().map((c) => {
       const st = statusOf(c);
       return `  ${c.name} (uid ${c.uid || '?'}) : ${st.label || 'aucune donnée'}`;
@@ -192,13 +262,15 @@
     return [
       `Facebook Online Contacts ${typeof GM_info !== 'undefined' ? GM_info.script.version : ''}`,
       `Navigateur : ${navigator.userAgent}`,
+      `Page : ${location.pathname}`,
       `Hook installé : ${presenceStats.hookedAt}, maintenant : ${new Date().toISOString()}`,
       `WebSocket interceptés : ${presenceStats.sockets.length}`, ...sockets,
-      `Topics MQTT reçus : ${presenceStats.topics.size}`, ...topics,
+      `Topics MQTT : ${presenceStats.topics.size}`, ...topics,
       `Trames de présence : ${presenceStats.frames} (JSON ${presenceStats.formats.json}, zlib ${presenceStats.formats.zlib}, inconnu ${presenceStats.formats.unknown})`,
       presenceStats.unknownSample ? `Exemple format inconnu : ${presenceStats.unknownSample}` : '',
-      `Mises à jour de présence : ${presenceStats.updates}, utilisateurs connus : ${presence.size}`,
-      `Dont en ligne : ${[...presence.values()].filter((s) => s.active).length}`,
+      `Mises à jour de présence : ${presenceStats.updates}, utilisateurs connus : ${presence.size}, dont en ligne : ${[...presence.values()].filter((s) => s.active).length}`,
+      `Extraits avec mots-clés de présence : ${presenceStats.snippets.length}`, ...presenceStats.snippets.map((x) => cut(`  ${x}`, 320)),
+      `Échantillons bruts (hors messagerie) :`, ...(samples.length ? samples : ['  aucun']),
       presenceStats.errors.length ? `Erreurs :\n  ${presenceStats.errors.join('\n  ')}` : 'Erreurs : aucune',
       `Contacts :`, ...(contacts.length ? contacts : ['  aucun']),
     ].filter(Boolean).join('\n');
