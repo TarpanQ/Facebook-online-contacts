@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Facebook Online Contacts
 // @namespace    https://github.com/TarpanQ/Facebook-online-contacts
-// @version      0.4.1
+// @version      0.4.2
 // @description  Modifie à la volée la page facebook.com : masque les pubs de la colonne de droite et y réinjecte un panneau "Contacts" avec le statut en ligne.
 // @match        https://www.facebook.com/*
 // @run-at       document-start
@@ -233,13 +233,29 @@
 
   // Photo et nom des contacts : la synchronisation Messenger (lightspeed) envoie
   // des lignes [5,"deleteThenInsertContact"|"verifyContactRowExists",[19,"<id>"],
-  // [19,"…"],"<url photo>","<nom>",…] dans du JSON encodé en chaîne.
+  // [19,"…"],"<url photo>",…,"<nom>",…] dans du JSON encodé en chaîne. Le nom est
+  // la première chaîne après la photo qui n'est ni une URL ni un chemin
+  // (deleteThenInsertContact intercale des liens de secours et des horodatages).
   const lsContacts = new Map();         // uid -> { pic, name }
   let lsApply = null;
   const unescapeLs = (x) => x
     .replace(/\\+u([0-9a-fA-F]{4})/g, (m, h) => String.fromCharCode(parseInt(h, 16)))
     .replace(/\\+\//g, '/').replace(/\\+"/g, '"');
-  const LS_CONTACT = /(?:deleteThenInsertContact|verifyContactRowExists)\\+",\[19,\\+"(\d+)\\+"\],\[19,\\+"\d+\\+"\],\\+"(https:(?:(?!\\+").)+)\\+",\\+"((?:(?!\\+").)*)\\+"/g;
+  const LS_CONTACT = /(?:deleteThenInsertContact|verifyContactRowExists)\\+",\[19,\\+"(\d+)\\+"\],\[19,\\+"\d+\\+"\],\\+"(https:(?:(?!\\+").)+)\\+"/g;
+  const LS_STRING = /\\+"((?:(?!\\+").)*)\\+"/g;
+  const isUrlish = (x) => /^(?:https?:|\\*\/)/.test(x);
+
+  function lsNameAfter(text, from) {
+    const row = text.slice(from, from + 4000);
+    const stop = row.search(/\]\],\[1,\[5,|\[5,\\+"/);   // fin de la ligne
+    const scope = stop > 0 ? row.slice(0, stop) : row;
+    LS_STRING.lastIndex = 0;
+    let m;
+    while ((m = LS_STRING.exec(scope))) {
+      if (m[1] && !isUrlish(m[1]) && !/^-?\d+$/.test(m[1])) return unescapeLs(m[1]);
+    }
+    return '';
+  }
 
   function scanLsContacts(bytes) {
     const text = utf8.decode(bytes);
@@ -247,7 +263,7 @@
     let m, found = 0;
     LS_CONTACT.lastIndex = 0;
     while ((m = LS_CONTACT.exec(text))) {
-      lsContacts.set(m[1], { pic: unescapeLs(m[2]), name: unescapeLs(m[3]) });
+      lsContacts.set(m[1], { pic: unescapeLs(m[2]), name: lsNameAfter(text, LS_CONTACT.lastIndex) });
       found++;
     }
     if (found && !lsApply) lsApply = setTimeout(() => { lsApply = null; applyLsContacts(); }, 1000);
@@ -262,7 +278,9 @@
       const info = c.uid && lsContacts.get(c.uid);
       if (!info) continue;
       if (info.pic && c.pic !== info.pic) { c.pic = info.pic; changed = true; }
-      if (info.name && c.name === c.id) { c.name = info.name; changed = true; }
+      // v0.4.1 a pu enregistrer un lien à la place du nom : on le répare.
+      const badName = c.name === c.id || isUrlish(c.name) || c.name.includes('media_fallback');
+      if (info.name && badName && c.name !== info.name) { c.name = info.name; changed = true; }
     }
     if (changed) { saveContacts(list); renderPanel(true); }
   }
