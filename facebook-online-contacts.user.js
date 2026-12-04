@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Facebook Online Contacts
 // @namespace    https://github.com/TarpanQ/Facebook-online-contacts
-// @version      0.4.0
+// @version      0.4.1
 // @description  Modifie à la volée la page facebook.com : masque les pubs de la colonne de droite et y réinjecte un panneau "Contacts" avec le statut en ligne.
 // @match        https://www.facebook.com/*
 // @run-at       document-start
@@ -103,7 +103,9 @@
       const p = e.presenceStatus ?? e.p ?? e.presence ?? e.status;
       const l = e.lastActiveTimeSeconds ?? e.l ?? e.lat ?? e.lastActive ?? e.last_active_time;
       const prev = presence.get(uid) || {};
-      const lastActive = l ? (l < 1e12 ? l * 1000 : l) : prev.lastActive || null;
+      // 0 ou -1 = heure inconnue (statut masqué) : on ne garde qu'un horodatage plausible.
+      const n = Number(l);
+      const lastActive = n > 1e9 ? (n < 1e12 ? n * 1000 : n) : prev.lastActive || null;
       const active = p === 2 || p === '2' || p === true || p === 'active' || p === 'ACTIVE';
       presence.set(uid, { active, lastActive, seenAt: now });
       presenceStats.updates++;
@@ -229,6 +231,42 @@
     }
   }
 
+  // Photo et nom des contacts : la synchronisation Messenger (lightspeed) envoie
+  // des lignes [5,"deleteThenInsertContact"|"verifyContactRowExists",[19,"<id>"],
+  // [19,"…"],"<url photo>","<nom>",…] dans du JSON encodé en chaîne.
+  const lsContacts = new Map();         // uid -> { pic, name }
+  let lsApply = null;
+  const unescapeLs = (x) => x
+    .replace(/\\+u([0-9a-fA-F]{4})/g, (m, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\+\//g, '/').replace(/\\+"/g, '"');
+  const LS_CONTACT = /(?:deleteThenInsertContact|verifyContactRowExists)\\+",\[19,\\+"(\d+)\\+"\],\[19,\\+"\d+\\+"\],\\+"(https:(?:(?!\\+").)+)\\+",\\+"((?:(?!\\+").)*)\\+"/g;
+
+  function scanLsContacts(bytes) {
+    const text = utf8.decode(bytes);
+    if (!text.includes('ContactRowExists') && !text.includes('InsertContact')) return;
+    let m, found = 0;
+    LS_CONTACT.lastIndex = 0;
+    while ((m = LS_CONTACT.exec(text))) {
+      lsContacts.set(m[1], { pic: unescapeLs(m[2]), name: unescapeLs(m[3]) });
+      found++;
+    }
+    if (found && !lsApply) lsApply = setTimeout(() => { lsApply = null; applyLsContacts(); }, 1000);
+  }
+
+  // Complète les contacts enregistrés : photo à jour, et vrai nom si le nom
+  // affiché n'est que l'identifiant du profil.
+  function applyLsContacts() {
+    const list = loadContacts();
+    let changed = false;
+    for (const c of list) {
+      const info = c.uid && lsContacts.get(c.uid);
+      if (!info) continue;
+      if (info.pic && c.pic !== info.pic) { c.pic = info.pic; changed = true; }
+      if (info.name && c.name === c.id) { c.name = info.name; changed = true; }
+    }
+    if (changed) { saveContacts(list); renderPanel(true); }
+  }
+
   function onBinary(sock, bytes) {
     sock.binary++;
     sock.bytes += bytes.length;
@@ -239,6 +277,7 @@
       sock.samples.push(`#${sock.binary} ${bytes.length} o | ${hex(bytes, 16)} | ${printable(bytes, 160)}`);
     }
     scanKeywords(sock, latin1.decode(bytes), '');
+    if (lightspeed) { try { scanLsContacts(bytes); } catch (err) { noteError('Contacts', err); } }
     if (sock.mqtt !== false) parseMqtt(sock, bytes);
   }
 
@@ -406,30 +445,43 @@
     renderPanel(true);
   }
 
-  // Les messages de présence utilisent l'identifiant numérique : on le résout
-  // à partir de la page de profil (requête same-origin avec les cookies).
-  const resolving = new Set();
-  async function resolveUid(contact) {
-    if (/^\d+$/.test(contact.id)) return contact.id;
-    const res = await fetch(`https://www.facebook.com/${encodeURIComponent(contact.id)}`, { credentials: 'include' });
-    const html = await res.text();
-    const m = html.match(/fb:\/\/profile\/(\d+)/) ||
-              html.match(/"profile_owner":\{"id":"(\d+)"/) ||
-              html.match(/"userVanity":"[^"]*","userID":"(\d+)"/);
-    return m ? m[1] : null;
+  // Page de profil (requête same-origin avec les cookies) : identifiant
+  // numérique et photo, pour les contacts absents de la synchro Messenger.
+  async function fetchProfileInfo(contact) {
+    const url = /^\d+$/.test(contact.id)
+      ? `https://www.facebook.com/profile.php?id=${contact.id}`
+      : `https://www.facebook.com/${encodeURIComponent(contact.id)}`;
+    const html = await (await fetch(url, { credentials: 'include' })).text();
+    const id = /^\d+$/.test(contact.id) ? contact.id : (
+      html.match(/fb:\/\/profile\/(\d+)/) ||
+      html.match(/"profile_owner":\{"id":"(\d+)"/) ||
+      html.match(/"userVanity":"[^"]*","userID":"(\d+)"/) || [])[1];
+    const pm = html.match(/"profilePicLarge":\{"uri":"([^"]+)"/) ||
+               html.match(/"profilePicNormal":\{"uri":"([^"]+)"/) ||
+               html.match(/"profilePic\d+":\{"uri":"([^"]+)"/) ||
+               html.match(/"profile_picture":\{"uri":"([^"]+)"/) ||
+               html.match(/<meta property="og:image" content="([^"]+)"/);
+    const pic = pm ? unescapeLs(pm[1]).replace(/&amp;/g, '&') : null;
+    return { uid: id || null, pic };
   }
 
+  const resolving = new Set();
   function ensureUids() {
     const list = loadContacts();
     for (const c of list) {
-      if (c.uid || resolving.has(c.id)) continue;
+      if ((c.uid && c.pic) || resolving.has(c.id)) continue;
+      if (c.uid && lsContacts.has(c.uid)) continue;
       resolving.add(c.id);
-      resolveUid(c).then((uid) => {
-        if (!uid) { log('ID numérique introuvable pour', c.id); return; }
+      fetchProfileInfo(c).then(({ uid, pic }) => {
+        if (!uid) log('ID numérique introuvable pour', c.id);
         const fresh = loadContacts();
         const target = fresh.find((x) => x.id === c.id);
-        if (target) { target.uid = uid; saveContacts(fresh); renderPanel(true); }
-      }).catch((err) => log('Résolution', c.id, err));
+        if (!target) return;
+        let changed = false;
+        if (uid && !target.uid) { target.uid = uid; changed = true; }
+        if (pic && !target.pic) { target.pic = pic; changed = true; }
+        if (changed) { saveContacts(fresh); applyLsContacts(); renderPanel(true); }
+      }).catch((err) => log('Profil', c.id, err));
     }
   }
 
@@ -548,8 +600,16 @@
       const img = document.createElement('img');
       img.className = 'foc-avatar';
       img.loading = 'lazy';
-      img.src = `https://graph.facebook.com/${encodeURIComponent(c.uid || c.id)}/picture?type=square`;
-      img.onerror = () => { img.removeAttribute('src'); };
+      const picUrl = (c.uid && lsContacts.get(c.uid)?.pic) || c.pic;
+      if (picUrl) img.src = picUrl;
+      img.alt = '';
+      img.onerror = () => {
+        img.removeAttribute('src');
+        // Lien expiré : on l'oublie pour en récupérer un nouveau.
+        const fresh = loadContacts();
+        const t = fresh.find((x) => x.id === c.id);
+        if (t && t.pic === picUrl) { delete t.pic; saveContacts(fresh); resolving.delete(c.id); }
+      };
 
       const pic = document.createElement('span');
       pic.className = 'foc-pic';
