@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Facebook Online Contacts
 // @namespace    https://github.com/TarpanQ/Facebook-online-contacts
-// @version      0.3.2
+// @version      0.4.0
 // @description  Modifie à la volée la page facebook.com : masque les pubs de la colonne de droite et y réinjecte un panneau "Contacts" avec le statut en ligne.
 // @match        https://www.facebook.com/*
 // @run-at       document-start
@@ -100,8 +100,8 @@
       const rawId = e.u ?? e.userId ?? e.user_id ?? e.uid ?? e.id;
       if (rawId == null) continue;
       const uid = String(rawId);
-      const p = e.p ?? e.presence ?? e.status;
-      const l = e.l ?? e.lat ?? e.lastActive ?? e.last_active_time;
+      const p = e.presenceStatus ?? e.p ?? e.presence ?? e.status;
+      const l = e.lastActiveTimeSeconds ?? e.l ?? e.lat ?? e.lastActive ?? e.last_active_time;
       const prev = presence.get(uid) || {};
       const lastActive = l ? (l < 1e12 ? l * 1000 : l) : prev.lastActive || null;
       const active = p === 2 || p === '2' || p === true || p === 'active' || p === 'ACTIVE';
@@ -188,9 +188,51 @@
     }
   }
 
+  // Format actuel (gateway.facebook.com/ws/streamcontroller) : un en-tête binaire
+  // suivi d'un objet JSON {"publishId":…,"presenceUpdates":[{"userId":"…",
+  // "presenceStatus":2,"lastActiveTimeSeconds":…}]}. presenceStatus 2 = actif.
+  // Un objet coupé sur plusieurs messages est complété avec le suivant.
+  function jsonEnd(text, start) {
+    let depth = 0, inStr = false;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) { if (c === '\\') i++; else if (c === '"') inStr = false; }
+      else if (c === '"') inStr = true;
+      else if (c === '{') depth++;
+      else if (c === '}' && --depth === 0) return i + 1;
+    }
+    return -1;
+  }
+
+  function parsePresenceUpdates(sock, bytes) {
+    const text = (sock.pending || '') + utf8.decode(bytes);
+    sock.pending = '';
+    let from = 0;
+    for (;;) {
+      const start = text.indexOf('{"', from);
+      if (start < 0) return;
+      const end = jsonEnd(text, start);
+      if (end < 0) {                         // objet incomplet : on attend la suite
+        if (text.length - start < 256 * 1024) sock.pending = text.slice(start);
+        return;
+      }
+      const chunk = text.slice(start, end);
+      if (chunk.includes('"presenceUpdates"')) {
+        try {
+          const msg = JSON.parse(chunk);
+          presenceStats.frames++;
+          presenceStats.formats.json++;
+          recordPresence(msg.presenceUpdates);
+        } catch (err) { noteError('presenceUpdates', err); }
+      }
+      from = end;
+    }
+  }
+
   function onBinary(sock, bytes) {
     sock.binary++;
     sock.bytes += bytes.length;
+    if (sock.pending || !/lightspeed/.test(sock.path)) parsePresenceUpdates(sock, bytes);
     const lightspeed = /lightspeed/.test(sock.path);
     // Échantillons bruts des connexions autres que la messagerie (où passent les messages privés).
     if (!lightspeed && sock.samples.length < 8) {
@@ -230,7 +272,7 @@
         const sock = {
           host: u.host, path: u.pathname, openedAt: Date.now(),
           binary: 0, text: 0, bytes: 0, packets: 0, hits: 0, inflated: 0,
-          mqtt: null, buf: null, samples: [],
+          mqtt: null, buf: null, pending: '', samples: [],
         };
         presenceStats.sockets.push(sock);
         // On écoute toutes les connexions : les trames MQTT sont décodées, les autres seulement échantillonnées.
