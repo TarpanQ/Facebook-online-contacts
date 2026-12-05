@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Facebook Online Contacts
 // @namespace    https://github.com/TarpanQ/Facebook-online-contacts
-// @version      0.4.2
-// @description  Modifie à la volée la page facebook.com : masque les pubs de la colonne de droite et y réinjecte un panneau "Contacts" avec le statut en ligne.
+// @version      0.5.0
+// @description  Modifie à la volée la page facebook.com : masque les pubs de la colonne de droite et y réinjecte un panneau "Contacts" (vos amis, mis à jour chaque jour) avec le statut en ligne.
 // @match        https://www.facebook.com/*
 // @run-at       document-start
 // @sandbox      JavaScript
@@ -12,6 +12,8 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_setClipboard
 // @grant        GM_info
+// @grant        GM_openInTab
+// @grant        GM_addValueChangeListener
 // @grant        unsafeWindow
 // @noframes
 // ==/UserScript==
@@ -390,6 +392,294 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Synchronisation de « Mes amis »
+  // ---------------------------------------------------------------------------
+  // Facebook n'offre pas d'API pour la liste d'amis. On ouvre la page
+  // facebook.com/friends/list dans un onglet en arrière-plan ; le script, qui
+  // tourne aussi dans cet onglet, y observe les requêtes GraphQL que la page
+  // fait elle-même pour charger la liste, puis rejoue la requête de pagination
+  // (même doc_id, curseur suivant) jusqu'au bout. Les liens « profile_id » de la
+  // page servent de secours. Le résultat est stocké (GM_setValue) et l'onglet se ferme.
+  const FRIENDS_URL = 'https://www.facebook.com/friends/list';
+  const SYNC_REQ_KEY = 'foc_sync_request';     // horodatage de la demande
+  const SYNC_RESULT_KEY = 'foc_sync_result';   // { at, ok, friends:[…], report }
+  const SYNC_EVERY_MS = 24 * 3600 * 1000;
+  const SYNC_TIMEOUT_MS = 90 * 1000;
+  const W_ = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  const isSyncTab = window.top === window &&
+    location.pathname.startsWith('/friends') &&
+    Date.now() - GM_getValue(SYNC_REQ_KEY, 0) < SYNC_TIMEOUT_MS;
+
+  // Parcourt un objet JSON et renvoie les « connexions » Relay (edges + page_info).
+  function findConnections(root) {
+    const out = [];
+    const stack = [root];
+    let guard = 0;
+    while (stack.length && guard++ < 200000) {
+      const o = stack.pop();
+      if (!o || typeof o !== 'object') continue;
+      if (Array.isArray(o.edges) && o.page_info) out.push(o);
+      for (const k in o) { const v = o[k]; if (v && typeof v === 'object') stack.push(v); }
+    }
+    return out;
+  }
+
+  const picOf = (u) => (u.profile_picture || u.profilePicture || u.profile_pic || u.image || u.photo || {}).uri || null;
+
+  // Un « ami » : objet avec un identifiant numérique et un nom.
+  function userOf(edge) {
+    const cands = [edge && edge.node, edge && edge.node && edge.node.node, edge && edge.node && edge.node.user,
+      edge && edge.node && edge.node.profile, edge];
+    for (const n of cands) {
+      if (n && /^\d{5,}$/.test(String(n.id || '')) && typeof n.name === 'string' && n.name) {
+        return { uid: String(n.id), name: n.name, pic: picOf(n) || (edge.node && picOf(edge.node)) };
+      }
+    }
+    // Certaines listes donnent title.text + url + image sans id direct.
+    const n = edge && edge.node;
+    if (n && n.title && n.title.text && n.url) {
+      const m = String(n.url).match(/profile\.php\?id=(\d+)|[?&]id=(\d+)/);
+      const id = (n.node && n.node.id) || (m && (m[1] || m[2]));
+      if (id && /^\d{5,}$/.test(String(id))) return { uid: String(id), name: n.title.text, pic: picOf(n) };
+    }
+    return null;
+  }
+
+  const parseGraphqlText = (text) => String(text).replace(/^for \(;;\);/, '').split('\n')
+    .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+
+  function runFriendsSync() {
+    const report = { started: new Date().toISOString(), requests: [], pages: 0, dom: 0, errors: [] };
+    const byQuery = new Map();               // nom de la requête -> Map(uid -> ami)
+    const domFriends = new Map();            // liens « profile_id » de la page
+    let best = null;                         // { body, conn, friendly, users }
+    let done = false;
+    const addTo = (friendly, u) => {
+      if (!byQuery.has(friendly)) byQuery.set(friendly, new Map());
+      const m = byQuery.get(friendly);
+      if (u && !m.has(u.uid)) m.set(u.uid, u);
+    };
+    // Préfère la requête de la liste d'amis, écarte suggestions et invitations.
+    const score = (e) => e.users + (e.body ? 500 : 0) +
+      (/friends?_?list|all_?friends|friends_?all/i.test(e.friendly) ? 2000 : /friend/i.test(e.friendly) ? 1000 : 0) -
+      (/pymk|suggest|request|mutual|birthday/i.test(e.friendly) ? 5000 : 0) +
+      (/pagination|refetch/i.test(e.friendly) ? 300 : 0) - (failed.has(e.friendly) ? 10000 : 0);
+    const failed = new Set();                // requêtes dont le rejeu n'a rien donné
+    const collected = () => {
+      const out = new Map(domFriends);
+      if (best) for (const [k, v] of byQuery.get(best.friendly) || []) out.set(k, v);
+      if (best && best.friendly !== 'html' && /friend/i.test(best.friendly)) {
+        for (const [k, v] of byQuery.get('html') || []) out.set(k, v);
+      }
+      return out;
+    };
+
+    function consider(body, json, friendly) {
+      for (const conn of findConnections(json)) {
+        const users = conn.edges.map(userOf).filter(Boolean);
+        if (!users.length) continue;
+        users.forEach((u) => addTo(friendly, u));
+        const entry = { body, conn, friendly, users: users.length };
+        const req = report.requests.find((r) => r.friendly === friendly);
+        if (req) req.users += users.length; else report.requests.push({ friendly, users: users.length });
+        if (!best || score(entry) >= score(best)) best = entry;
+      }
+    }
+
+    // 1. Requêtes GraphQL faites par la page (fetch et XMLHttpRequest).
+    const bodyToString = (b) => {
+      if (!b) return '';
+      if (typeof b === 'string') return b;
+      try { return new URLSearchParams(b).toString(); } catch { return ''; }
+    };
+    const onGraphql = (body, text) => {
+      try {
+        const params = new URLSearchParams(body);
+        const friendly = params.get('fb_api_req_friendly_name') || '?';
+        for (const json of parseGraphqlText(text)) consider(body, json, friendly);
+      } catch (err) { report.errors.push(`graphql : ${err.message}`); }
+    };
+    const origFetch = W_.fetch;
+    W_.fetch = function (input, init) {
+      const p = origFetch.apply(this, arguments);
+      try {
+        const url = String((input && input.url) || input);
+        if (/\/api\/graphql/.test(url)) {
+          const body = bodyToString(init && init.body);
+          p.then((r) => r.clone().text()).then((t) => onGraphql(body, t)).catch(() => {});
+        }
+      } catch { /* ignore */ }
+      return p;
+    };
+    const XHR = W_.XMLHttpRequest.prototype;
+    const origOpen = XHR.open, origSend = XHR.send;
+    XHR.open = function (m, url) { this.__focUrl = String(url); return origOpen.apply(this, arguments); };
+    XHR.send = function (body) {
+      if (/\/api\/graphql/.test(this.__focUrl || '')) {
+        const b = bodyToString(body);
+        this.addEventListener('load', () => { try { onGraphql(b, this.responseText); } catch { /* ignore */ } });
+      }
+      return origSend.apply(this, arguments);
+    };
+
+    // 2. Données préchargées dans le HTML, et liens « profile_id » de la page.
+    function scanPage() {
+      for (const s of document.querySelectorAll('script[type="application/json"]')) {
+        if (!s.textContent.includes('page_info')) continue;
+        try { consider(null, JSON.parse(s.textContent), 'html'); } catch { /* ignore */ }
+      }
+      for (const a of document.querySelectorAll('a[href*="profile_id="]')) {
+        const m = a.href.match(/profile_id=(\d+)/);
+        const name = (a.innerText || a.getAttribute('aria-label') || '').split('\n').map((x) => x.trim()).filter(Boolean)[0];
+        if (!m || !name || domFriends.has(m[1])) continue;
+        const img = a.querySelector('image, img');
+        const pic = img ? img.getAttribute('xlink:href') || img.getAttribute('href') || img.src : null;
+        domFriends.set(m[1], { uid: m[1], name, pic });
+        report.dom++;
+      }
+    }
+
+    // 3. Rejoue la requête de pagination jusqu'à la fin de la liste.
+    async function paginate() {
+      const W = W_;
+      while (best && best.body && !failed.has(best.friendly) && best.conn.page_info.has_next_page && report.pages < 100) {
+        const params = new URLSearchParams(best.body);
+        let vars;
+        try { vars = JSON.parse(params.get('variables') || '{}'); } catch { return; }
+        const cursor = best.conn.page_info.end_cursor;
+        if (!cursor) return;
+        let set = false;
+        for (const k of ['cursor', 'after']) if (k in vars) { vars[k] = cursor; set = true; }
+        if (!set) vars.cursor = cursor;
+        for (const k of ['count', 'first']) if (k in vars) vars[k] = Math.max(vars[k], 50);
+        params.set('variables', JSON.stringify(vars));
+        const res = await W.fetch('/api/graphql/', {
+          method: 'POST', credentials: 'include',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        });
+        const text = await res.text();
+        const prev = best;
+        let next = null;
+        for (const json of parseGraphqlText(text)) {
+          for (const conn of findConnections(json)) {
+            const users = conn.edges.map(userOf).filter(Boolean);
+            if (users.length) { users.forEach((u) => addTo(prev.friendly, u)); next = conn; }
+          }
+        }
+        report.pages++;
+        if (!next || next.page_info.end_cursor === cursor) { failed.add(prev.friendly); break; }
+        best = { ...prev, conn: next };
+      }
+    }
+
+    // Fait défiler la page pour déclencher le chargement (et capturer la pagination).
+    function nudge() {
+      window.scrollTo(0, document.body.scrollHeight);
+      for (const el of document.querySelectorAll('div')) {
+        if (el.scrollHeight > el.clientHeight + 200 && /(auto|scroll)/.test(getComputedStyle(el).overflowY)) {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
+    }
+
+    async function finish(ok) {
+      if (done) return;
+      done = true;
+      scanPage();
+      report.ended = new Date().toISOString();
+      report.best = best ? { friendly: best.friendly, replayable: !!best.body, hasNext: !!best.conn.page_info.has_next_page } : null;
+      const friends = collected();
+      report.count = friends.size;
+      report.queries = [...byQuery.entries()].map(([k, m]) => `${k}:${m.size}`);
+      GM_setValue(SYNC_RESULT_KEY, JSON.stringify({ at: Date.now(), ok: ok && friends.size > 0, friends: [...friends.values()], report }));
+      GM_setValue(SYNC_REQ_KEY, 0);
+      setTimeout(() => window.close(), 500);
+    }
+
+    async function loop() {
+      const t0 = Date.now();
+      let stable = 0, last = -1;
+      while (Date.now() - t0 < SYNC_TIMEOUT_MS - 10000) {
+        await new Promise((r) => setTimeout(r, 2000));
+        scanPage();
+        if (best && best.body) {
+          try { await paginate(); } catch (err) { report.errors.push(`pagination : ${err.message}`); }
+          if (!best.conn.page_info.has_next_page && !failed.has(best.friendly)) return finish(true);
+        }
+        nudge();
+        const n = collected().size;
+        stable = n === last ? stable + 1 : 0;
+        last = n;
+        if (stable >= 6 && n) return finish(true);   // plus rien de nouveau depuis 12 s
+      }
+      finish(collected().size > 0);
+    }
+
+    const go = () => loop().catch((err) => { report.errors.push(err.message); finish(false); });
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true });
+    else go();
+  }
+
+  // Côté page normale : lancer la synchro et intégrer son résultat.
+  function requestFriendsSync(manual) {
+    const pending = Date.now() - GM_getValue(SYNC_REQ_KEY, 0) < SYNC_TIMEOUT_MS;
+    if (pending) return;
+    GM_setValue(SYNC_REQ_KEY, Date.now());
+    friendsSyncState = 'running';
+    renderPanel(true);
+    syncTab = GM_openInTab(FRIENDS_URL, { active: false, insert: true, setParent: true });
+    // Si l'onglet ne répond pas, on abandonne proprement.
+    setTimeout(() => {
+      if (friendsSyncState === 'running') { friendsSyncState = 'failed'; GM_setValue(SYNC_REQ_KEY, 0); closeSyncTab(); renderPanel(true); }
+    }, SYNC_TIMEOUT_MS + 5000);
+    log('Synchro des amis lancée', manual ? '(manuelle)' : '(quotidienne)');
+  }
+
+  let syncTab = null;
+  const closeSyncTab = () => { try { if (syncTab && !syncTab.closed) syncTab.close(); } catch { /* ignore */ } syncTab = null; };
+  let friendsSyncState = 'idle';               // idle | running | failed | done
+  const HIDDEN_KEY = 'foc_hidden';             // amis retirés à la main (non réimportés)
+
+  function applySyncResult(raw) {
+    let res;
+    try { res = JSON.parse(raw); } catch { return; }
+    closeSyncTab();
+    if (!res || !res.ok) { friendsSyncState = 'failed'; renderPanel(true); return; }
+    const hidden = new Set(JSON.parse(GM_getValue(HIDDEN_KEY, '[]')));
+    const list = loadContacts();
+    const byUid = new Map(list.filter((c) => c.uid).map((c) => [c.uid, c]));
+    const kept = list.filter((c) => c.src !== 'friends');           // contacts ajoutés à la main
+    for (const f of res.friends) {
+      if (hidden.has(f.uid)) continue;
+      const manual = byUid.get(f.uid);
+      if (manual && manual.src !== 'friends') { if (!manual.pic && f.pic) manual.pic = f.pic; continue; }
+      kept.push({ id: f.uid, uid: f.uid, name: f.name, pic: f.pic || (manual && manual.pic) || undefined, src: 'friends' });
+    }
+    kept.sort((a, b) => a.name.localeCompare(b.name));
+    saveContacts(kept);
+    GM_setValue('foc_friends_synced_at', res.at);
+    friendsSyncState = 'done';
+    renderPanel(true);
+  }
+
+  function friendsSyncLabel() {
+    const at = GM_getValue('foc_friends_synced_at', 0);
+    if (friendsSyncState === 'running') return 'Mise à jour des amis…';
+    if (friendsSyncState === 'failed') return 'Échec de la mise à jour des amis (voir le diagnostic)';
+    return at ? `Amis mis à jour le ${new Date(at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}` : '';
+  }
+
+  function syncReport() {
+    let res;
+    try { res = JSON.parse(GM_getValue(SYNC_RESULT_KEY, 'null')); } catch { res = null; }
+    if (!res) return 'Synchro des amis : jamais lancée';
+    return `Synchro des amis : ${new Date(res.at).toISOString()}, ${res.ok ? 'réussie' : 'échouée'}, ${res.friends.length} amis\n` +
+      `  ${JSON.stringify(res.report)}`;
+  }
+
+  // ---------------------------------------------------------------------------
   // Styles
   // ---------------------------------------------------------------------------
   GM_addStyle(`
@@ -410,6 +700,23 @@
       font-size: 20px; line-height: 1; color: var(--secondary-text, #65676b);
       border-radius: 50%; width: 32px; height: 32px;
     }
+    #${PANEL_ID} .foc-actions { display: flex; gap: 4px; }
+    #${PANEL_ID} .foc-sync {
+      cursor: pointer; border: none; background: transparent;
+      font-size: 18px; line-height: 1; color: var(--secondary-text, #65676b);
+      border-radius: 50%; width: 32px; height: 32px;
+    }
+    #${PANEL_ID} .foc-sync:hover { background: var(--hover-overlay, rgba(0,0,0,.05)); }
+    #${PANEL_ID} .foc-spin { animation: foc-spin 1s linear infinite; }
+    @keyframes foc-spin { to { transform: rotate(360deg); } }
+    #${PANEL_ID} .foc-sync-info { padding: 0 8px 4px; font-size: 12px; color: var(--secondary-text, #65676b); }
+    #${PANEL_ID} .foc-sync-info:empty { display: none; }
+    #${PANEL_ID} .foc-more {
+      display: block; width: 100%; margin-top: 4px; padding: 8px; border: none; border-radius: 8px;
+      background: transparent; cursor: pointer; text-align: left; font-size: 13px;
+      color: var(--secondary-text, #65676b);
+    }
+    #${PANEL_ID} .foc-more:hover,
     #${PANEL_ID} .foc-add:hover,
     #${PANEL_ID} .foc-item:hover { background: var(--hover-overlay, rgba(0,0,0,.05)); }
     #${PANEL_ID} .foc-item {
@@ -597,17 +904,29 @@
 
     ensureUids();
     const rank = { online: 0, recent: 1, offline: 2, unknown: 3 };
-    const contacts = loadContacts()
+    const all = loadContacts()
       .map((c) => ({ ...c, status: statusOf(c) }))
       .sort((a, b) => rank[a.status.kind] - rank[b.status.kind] || a.name.localeCompare(b.name));
+    // Avec toute la liste d'amis, on n'affiche d'office que les personnes actives.
+    const active = all.filter((c) => c.status.kind === 'online' || c.status.kind === 'recent');
+    const rest = all.length - active.length;
+    const contacts = showAllContacts || all.length <= 15 ? all : active;
+    const syncing = friendsSyncState === 'running';
     panel.innerHTML = `
       <div class="foc-header">
         <span>Contacts</span>
-        <button class="foc-add" title="Ajouter un contact">+</button>
+        <span class="foc-actions">
+          <button class="foc-sync${syncing ? ' foc-spin' : ''}" title="Mettre à jour la liste d'amis">⟳</button>
+          <button class="foc-add" title="Ajouter un contact">+</button>
+        </span>
       </div>
-      ${contacts.length ? '' : '<div class="foc-empty">Aucun contact. Cliquez sur + pour en ajouter.</div>'}
+      <div class="foc-sync-info"></div>
+      ${all.length ? '' : '<div class="foc-empty">Aucun contact. Cliquez sur ⟳ pour importer vos amis, ou sur + pour en ajouter un.</div>'}
+      ${all.length && !contacts.length ? '<div class="foc-empty">Personne n\'est en ligne pour le moment.</div>' : ''}
     `;
+    panel.querySelector('.foc-sync-info').textContent = friendsSyncLabel();
     panel.querySelector('.foc-add').addEventListener('click', promptAddContact);
+    panel.querySelector('.foc-sync').addEventListener('click', () => requestFriendsSync(true));
 
     for (const c of contacts) {
       const a = document.createElement('a');
@@ -652,13 +971,27 @@
       rm.addEventListener('click', (e) => {
         e.preventDefault(); e.stopPropagation();
         saveContacts(loadContacts().filter((x) => x.id !== c.id));
+        if (c.src === 'friends') {   // ne pas le réimporter à la prochaine synchro
+          const hidden = new Set(JSON.parse(GM_getValue(HIDDEN_KEY, '[]')));
+          hidden.add(c.uid);
+          GM_setValue(HIDDEN_KEY, JSON.stringify([...hidden]));
+        }
         renderPanel(true);
       });
 
       a.append(pic, text, rm);
       panel.append(a);
     }
+
+    if (all.length > 15 && rest > 0) {
+      const more = document.createElement('button');
+      more.className = 'foc-more';
+      more.textContent = showAllContacts ? 'Afficher seulement les personnes actives' : `Afficher les ${rest} autres`;
+      more.addEventListener('click', () => { showAllContacts = !showAllContacts; renderPanel(true); });
+      panel.append(more);
+    }
   }
+  let showAllContacts = false;
 
   function apply() {
     const rail = getRightRail();
@@ -678,6 +1011,7 @@
   });
 
   GM_registerMenuCommand('Ajouter un contact', promptAddContact);
+  GM_registerMenuCommand('Mettre à jour la liste d\'amis', () => requestFriendsSync(true));
   GM_registerMenuCommand('Vider la liste des contacts', () => {
     if (confirm('Supprimer tous les contacts enregistrés ?')) { saveContacts([]); renderPanel(true); }
   });
@@ -687,7 +1021,7 @@
     alert(`Mode debug ${CONFIG.debug ? 'désactivé' : 'activé'}. Rechargez la page.`);
   });
   GM_registerMenuCommand('Diagnostic statut en ligne (copier)', () => {
-    const report = presenceReport();
+    const report = presenceReport() + '\n' + syncReport();
     console.log('[FOC]\n' + report);
     try { GM_setClipboard(report, 'text'); } catch { /* presse-papiers indisponible */ }
     alert(report + '\n\n(Rapport copié dans le presse-papiers et affiché dans la console.)');
@@ -697,7 +1031,20 @@
     observer.observe(document.body, { childList: true, subtree: true });
     apply();
     setInterval(() => renderPanel(true), 60000); // rafraîchit les "il y a X min"
+    // Résultat de la synchro des amis (écrit par l'onglet de synchro).
+    GM_addValueChangeListener(SYNC_RESULT_KEY, (key, oldVal, newVal) => applySyncResult(newVal));
+    // Mise à jour quotidienne de la liste d'amis.
+    const checkDaily = () => {
+      if (Date.now() - GM_getValue('foc_friends_synced_at', 0) > SYNC_EVERY_MS &&
+          Date.now() - GM_getValue('foc_sync_last_try', 0) > 3600 * 1000) {
+        GM_setValue('foc_sync_last_try', Date.now());
+        requestFriendsSync(false);
+      }
+    };
+    setTimeout(checkDaily, 15000);
+    setInterval(checkDaily, 3600 * 1000);
   }
-  if (document.body) start();
+  if (isSyncTab) runFriendsSync();             // onglet de synchro : pas de panneau
+  else if (document.body) start();
   else document.addEventListener('DOMContentLoaded', start, { once: true });
 })();
