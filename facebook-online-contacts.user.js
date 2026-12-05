@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Facebook Online Contacts
 // @namespace    https://github.com/TarpanQ/Facebook-online-contacts
-// @version      0.3.0
+// @version      0.4.2
 // @description  Modifie à la volée la page facebook.com : masque les pubs de la colonne de droite et y réinjecte un panneau "Contacts" avec le statut en ligne.
 // @match        https://www.facebook.com/*
 // @run-at       document-start
@@ -10,6 +10,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
+// @grant        GM_info
 // @grant        unsafeWindow
 // @noframes
 // ==/UserScript==
@@ -23,7 +25,7 @@
   const CONFIG = {
     hideSponsored: true,      // masquer le bloc "Sponsorisé" de la colonne de droite
     showContactsPanel: true,  // injecter le panneau Contacts
-    debug: false,
+    debug: GM_getValue('foc_debug', false), // journal [FOC] dans la console (menu Tampermonkey)
   };
 
   // Libellés possibles du bloc pub selon la langue de l'interface.
@@ -47,18 +49,65 @@
   // tôt possible (@run-at document-start) pour ne pas rater la liste initiale.
   const RECENT_MINUTES = 15;            // "actif récemment" en dessous de ce seuil
   const presence = new Map();           // uid -> { active: bool, lastActive: ms|null, seenAt: ms }
-  const presenceStats = { sockets: 0, frames: 0, updates: 0 };
+  const presenceStats = {
+    hookedAt: new Date().toISOString(),
+    sockets: [],                        // voir hookWebSocket
+    topics: new Map(),                  // "chemin topic" -> { count, sample }
+    frames: 0, updates: 0,
+    formats: { json: 0, zlib: 0, unknown: 0 },
+    unknownSample: '',
+    snippets: [],                       // extraits autour des mots-clés de présence
+    errors: [],
+  };
   let presenceRerender = null;
 
+  const noteError = (where, err) => {
+    const msg = `${where} : ${err && err.message ? err.message : err}`;
+    if (presenceStats.errors.length < 10) presenceStats.errors.push(msg);
+    log(msg);
+  };
+
+  const hex = (bytes, n = 24) => Array.from(bytes.subarray(0, n), (b) => b.toString(16).padStart(2, '0')).join(' ');
+  const latin1 = new TextDecoder('latin1');
+  // Ne garde que le texte lisible d'une trame binaire (les octets non imprimables deviennent "·").
+  const printable = (bytes, max = 200) =>
+    latin1.decode(bytes.subarray(0, max * 2)).replace(/[^\x20-\x7e]+/g, '·').slice(0, max);
+
+  // Mots-clés qui trahissent des données de présence, quel que soit le format.
+  const PRESENCE_WORDS = /presence|last_?active|active_?status|is_?active|active_?now|online_?status|availability/i;
+  const SOCKET_LABEL = (s) => s.path.replace(/^\/ws\//, '');
+
+  function scanKeywords(sock, text, origin) {
+    const re = new RegExp(PRESENCE_WORDS.source, 'gi');
+    let m, n = 0;
+    while ((m = re.exec(text)) && n < 3) {
+      n++;
+      sock.hits++;
+      if (presenceStats.snippets.length < 25) {
+        const from = Math.max(0, m.index - 120);
+        presenceStats.snippets.push(`[${SOCKET_LABEL(sock)}${origin}] …${text.slice(from, m.index + 180).replace(/[^\x20-\x7e]+/g, '·')}…`);
+      }
+    }
+  }
+
+  // Les entrées de présence ont connu plusieurs formats : on accepte les clés
+  // courtes (u/p/l) et longues (userId/presence/lastActive…).
   function recordPresence(list) {
     if (!Array.isArray(list)) return;
     const now = Date.now();
     for (const e of list) {
-      if (!e || e.u == null) continue;
-      const uid = String(e.u);
+      if (!e) continue;
+      const rawId = e.u ?? e.userId ?? e.user_id ?? e.uid ?? e.id;
+      if (rawId == null) continue;
+      const uid = String(rawId);
+      const p = e.presenceStatus ?? e.p ?? e.presence ?? e.status;
+      const l = e.lastActiveTimeSeconds ?? e.l ?? e.lat ?? e.lastActive ?? e.last_active_time;
       const prev = presence.get(uid) || {};
-      const lastActive = e.l ? e.l * 1000 : prev.lastActive || null;
-      presence.set(uid, { active: e.p === 2, lastActive, seenAt: now });
+      // 0 ou -1 = heure inconnue (statut masqué) : on ne garde qu'un horodatage plausible.
+      const n = Number(l);
+      const lastActive = n > 1e9 ? (n < 1e12 ? n * 1000 : n) : prev.lastActive || null;
+      const active = p === 2 || p === '2' || p === true || p === 'active' || p === 'ACTIVE';
+      presence.set(uid, { active, lastActive, seenAt: now });
       presenceStats.updates++;
     }
     if (!presenceRerender) {
@@ -69,47 +118,204 @@
   function handlePresencePayload(text) {
     try {
       const msg = JSON.parse(text);
-      recordPresence(msg.list);
-    } catch (err) { log('Présence illisible', err); }
+      recordPresence(msg.list || msg.presence || msg.users || (Array.isArray(msg) ? msg : null));
+    } catch (err) { noteError('Présence illisible', err); }
   }
 
   const utf8 = new TextDecoder();
+  const PRESENCE_TOPICS = /presence/i;  // /orca_presence, /presence, …
 
-  // Décode une trame MQTT PUBLISH (le WebSocket peut en regrouper plusieurs).
-  function parseMqttFrames(buf) {
-    const bytes = new Uint8Array(buf);
+  const inflate = (bytes) => new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))).text();
+
+  function decodePayload(payload) {
+    if (payload[0] === 0x7b /* { */ || payload[0] === 0x5b /* [ */) {
+      presenceStats.formats.json++;
+      handlePresencePayload(utf8.decode(payload));
+    } else if (payload[0] === 0x78 && typeof DecompressionStream === 'function') {
+      presenceStats.formats.zlib++;
+      inflate(payload).then(handlePresencePayload).catch((err) => noteError('zlib', err));
+    } else {
+      presenceStats.formats.unknown++;
+      if (!presenceStats.unknownSample) presenceStats.unknownSample = hex(payload);
+    }
+  }
+
+  const isTopic = (s) => s.length > 0 && s.length < 200 && /^[\x21-\x7e]+$/.test(s);
+
+  // Décode les paquets MQTT d'une connexion. Un paquet peut être coupé sur
+  // plusieurs messages WebSocket : le reste est gardé pour le message suivant.
+  function parseMqtt(sock, chunk) {
+    let bytes = chunk;
+    if (sock.buf) { bytes = new Uint8Array(sock.buf.length + chunk.length); bytes.set(sock.buf); bytes.set(chunk, sock.buf.length); }
+    sock.buf = null;
     let i = 0;
     while (i < bytes.length) {
+      const start = i;
       const header = bytes[i++];
-      let len = 0, mult = 1, b;
-      do { b = bytes[i++]; len += (b & 0x7f) * mult; mult *= 128; } while (b & 0x80 && i < bytes.length);
+      const type = header >> 4;
+      if (type < 1 || type > 14) { sock.mqtt = false; return; }
+      let len = 0, mult = 1, b, ok = false;
+      for (let k = 0; k < 4 && i < bytes.length; k++) {
+        b = bytes[i++]; len += (b & 0x7f) * mult; mult *= 128;
+        if (!(b & 0x80)) { ok = true; break; }
+      }
+      if (!ok || i + len > bytes.length) {
+        if (bytes.length - start > 4 * 1024 * 1024) { sock.mqtt = false; return; }
+        sock.buf = bytes.slice(start);         // paquet incomplet : on attend la suite
+        return;
+      }
       const end = i + len;
-      if (end > bytes.length) return;
-      if ((header >> 4) === 3) { // PUBLISH
+      sock.packets++;
+      if (type === 3) { // PUBLISH
         const qos = (header >> 1) & 3;
         const tlen = (bytes[i] << 8) | bytes[i + 1];
         const topic = utf8.decode(bytes.subarray(i + 2, i + 2 + tlen));
-        let p = i + 2 + tlen + (qos ? 2 : 0);
-        if (topic === '/orca_presence' || topic === '/presence') {
+        if (!isTopic(topic)) { sock.mqtt = false; return; }
+        sock.mqtt = true;
+        const payload = bytes.subarray(i + 2 + tlen + (qos ? 2 : 0), end);
+        const key = `${SOCKET_LABEL(sock)} ${topic}`;
+        const t = presenceStats.topics.get(key) || { count: 0, sample: printable(payload, 60) };
+        t.count++;
+        presenceStats.topics.set(key, t);
+        if (PRESENCE_TOPICS.test(topic)) {
           presenceStats.frames++;
-          const payload = bytes.subarray(p, end);
-          if (payload[0] === 0x7b /* { */) {
-            handlePresencePayload(utf8.decode(payload));
-          } else if (payload[0] === 0x78 && typeof DecompressionStream === 'function') {
-            // charge utile compressée (zlib)
-            new Response(new Blob([payload]).stream().pipeThrough(new DecompressionStream('deflate')))
-              .text().then(handlePresencePayload).catch((err) => log('zlib', err));
-          }
+          decodePayload(payload);
+        } else if (payload[0] === 0x78 && sock.inflated < 100 && typeof DecompressionStream === 'function') {
+          // Charge utile compressée d'un autre topic : on y cherche aussi les mots-clés.
+          sock.inflated++;
+          inflate(payload).then((txt) => scanKeywords(sock, txt, ` ${topic} zlib`)).catch(() => {});
         }
       }
       i = end;
     }
   }
 
-  function onSocketMessage(ev) {
+  // Format actuel (gateway.facebook.com/ws/streamcontroller) : un en-tête binaire
+  // suivi d'un objet JSON {"publishId":…,"presenceUpdates":[{"userId":"…",
+  // "presenceStatus":2,"lastActiveTimeSeconds":…}]}. presenceStatus 2 = actif.
+  // Un objet coupé sur plusieurs messages est complété avec le suivant.
+  function jsonEnd(text, start) {
+    let depth = 0, inStr = false;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) { if (c === '\\') i++; else if (c === '"') inStr = false; }
+      else if (c === '"') inStr = true;
+      else if (c === '{') depth++;
+      else if (c === '}' && --depth === 0) return i + 1;
+    }
+    return -1;
+  }
+
+  function parsePresenceUpdates(sock, bytes) {
+    const text = (sock.pending || '') + utf8.decode(bytes);
+    sock.pending = '';
+    let from = 0;
+    for (;;) {
+      const start = text.indexOf('{"', from);
+      if (start < 0) return;
+      const end = jsonEnd(text, start);
+      if (end < 0) {                         // objet incomplet : on attend la suite
+        if (text.length - start < 256 * 1024) sock.pending = text.slice(start);
+        return;
+      }
+      const chunk = text.slice(start, end);
+      if (chunk.includes('"presenceUpdates"')) {
+        try {
+          const msg = JSON.parse(chunk);
+          presenceStats.frames++;
+          presenceStats.formats.json++;
+          recordPresence(msg.presenceUpdates);
+        } catch (err) { noteError('presenceUpdates', err); }
+      }
+      from = end;
+    }
+  }
+
+  // Photo et nom des contacts : la synchronisation Messenger (lightspeed) envoie
+  // des lignes [5,"deleteThenInsertContact"|"verifyContactRowExists",[19,"<id>"],
+  // [19,"…"],"<url photo>",…,"<nom>",…] dans du JSON encodé en chaîne. Le nom est
+  // la première chaîne après la photo qui n'est ni une URL ni un chemin
+  // (deleteThenInsertContact intercale des liens de secours et des horodatages).
+  const lsContacts = new Map();         // uid -> { pic, name }
+  let lsApply = null;
+  const unescapeLs = (x) => x
+    .replace(/\\+u([0-9a-fA-F]{4})/g, (m, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\+\//g, '/').replace(/\\+"/g, '"');
+  const LS_CONTACT = /(?:deleteThenInsertContact|verifyContactRowExists)\\+",\[19,\\+"(\d+)\\+"\],\[19,\\+"\d+\\+"\],\\+"(https:(?:(?!\\+").)+)\\+"/g;
+  const LS_STRING = /\\+"((?:(?!\\+").)*)\\+"/g;
+  const isUrlish = (x) => /^(?:https?:|\\*\/)/.test(x);
+
+  function lsNameAfter(text, from) {
+    const row = text.slice(from, from + 4000);
+    const stop = row.search(/\]\],\[1,\[5,|\[5,\\+"/);   // fin de la ligne
+    const scope = stop > 0 ? row.slice(0, stop) : row;
+    LS_STRING.lastIndex = 0;
+    let m;
+    while ((m = LS_STRING.exec(scope))) {
+      if (m[1] && !isUrlish(m[1]) && !/^-?\d+$/.test(m[1])) return unescapeLs(m[1]);
+    }
+    return '';
+  }
+
+  function scanLsContacts(bytes) {
+    const text = utf8.decode(bytes);
+    if (!text.includes('ContactRowExists') && !text.includes('InsertContact')) return;
+    let m, found = 0;
+    LS_CONTACT.lastIndex = 0;
+    while ((m = LS_CONTACT.exec(text))) {
+      lsContacts.set(m[1], { pic: unescapeLs(m[2]), name: lsNameAfter(text, LS_CONTACT.lastIndex) });
+      found++;
+    }
+    if (found && !lsApply) lsApply = setTimeout(() => { lsApply = null; applyLsContacts(); }, 1000);
+  }
+
+  // Complète les contacts enregistrés : photo à jour, et vrai nom si le nom
+  // affiché n'est que l'identifiant du profil.
+  function applyLsContacts() {
+    const list = loadContacts();
+    let changed = false;
+    for (const c of list) {
+      const info = c.uid && lsContacts.get(c.uid);
+      if (!info) continue;
+      if (info.pic && c.pic !== info.pic) { c.pic = info.pic; changed = true; }
+      // v0.4.1 a pu enregistrer un lien à la place du nom : on le répare.
+      const badName = c.name === c.id || isUrlish(c.name) || c.name.includes('media_fallback');
+      if (info.name && badName && c.name !== info.name) { c.name = info.name; changed = true; }
+    }
+    if (changed) { saveContacts(list); renderPanel(true); }
+  }
+
+  function onBinary(sock, bytes) {
+    sock.binary++;
+    sock.bytes += bytes.length;
+    if (sock.pending || !/lightspeed/.test(sock.path)) parsePresenceUpdates(sock, bytes);
+    const lightspeed = /lightspeed/.test(sock.path);
+    // Échantillons bruts des connexions autres que la messagerie (où passent les messages privés).
+    if (!lightspeed && sock.samples.length < 8) {
+      sock.samples.push(`#${sock.binary} ${bytes.length} o | ${hex(bytes, 16)} | ${printable(bytes, 160)}`);
+    }
+    scanKeywords(sock, latin1.decode(bytes), '');
+    if (lightspeed) { try { scanLsContacts(bytes); } catch (err) { noteError('Contacts', err); } }
+    if (sock.mqtt !== false) parseMqtt(sock, bytes);
+  }
+
+  // ev.data peut venir d'un autre contexte JS que celui du script (bac à sable
+  // Tampermonkey) : on évite instanceof, qui échoue d'un contexte à l'autre.
+  const kindOf = (x) => Object.prototype.toString.call(x).slice(8, -1);
+
+  function onSocketMessage(sock, ev) {
     const d = ev.data;
-    if (d instanceof ArrayBuffer) parseMqttFrames(d);
-    else if (d instanceof Blob) d.arrayBuffer().then(parseMqttFrames).catch(() => {});
+    try {
+      const k = kindOf(d);
+      if (k === 'ArrayBuffer') onBinary(sock, new Uint8Array(d));
+      else if (k === 'Blob') d.arrayBuffer().then((ab) => onBinary(sock, new Uint8Array(ab))).catch((err) => noteError('Blob', err));
+      else {
+        sock.text++;
+        const s = String(d);
+        if (sock.samples.length < 8) sock.samples.push(`texte : ${s.slice(0, 160)}`);
+        scanKeywords(sock, s, ' texte');
+      }
+    } catch (err) { noteError('Trame', err); }
   }
 
   (function hookWebSocket() {
@@ -118,11 +324,18 @@
     if (!Native || Native.__focHooked) return;
     const Hooked = function (url, protocols) {
       const ws = protocols === undefined ? new Native(url) : new Native(url, protocols);
-      if (/edge-chat|chat-e2ee|\/chat\?/.test(String(url))) {
-        presenceStats.sockets++;
-        ws.addEventListener('message', onSocketMessage);
-        log('WebSocket Messenger intercepté', url);
-      }
+      try {
+        const u = new URL(String(url), location.href);
+        const sock = {
+          host: u.host, path: u.pathname, openedAt: Date.now(),
+          binary: 0, text: 0, bytes: 0, packets: 0, hits: 0, inflated: 0,
+          mqtt: null, buf: null, pending: '', samples: [],
+        };
+        presenceStats.sockets.push(sock);
+        // On écoute toutes les connexions : les trames MQTT sont décodées, les autres seulement échantillonnées.
+        ws.addEventListener('message', (ev) => onSocketMessage(sock, ev));
+        log('WebSocket intercepté', u.host + u.pathname);
+      } catch (err) { noteError('Hook', err); }
       return ws;
     };
     Hooked.prototype = Native.prototype;
@@ -130,6 +343,37 @@
     Hooked.__focHooked = true;
     W.WebSocket = Hooked;
   })();
+
+  function presenceReport() {
+    const cut = (s, n = 300) => (s.length > n ? s.slice(0, n) + '…' : s);
+    const mqttLabel = (s) => (s.mqtt === true ? 'MQTT' : s.mqtt === false ? 'pas MQTT' : 'MQTT ?');
+    const sockets = presenceStats.sockets.map((s) =>
+      `  ${s.host}${s.path} : ${mqttLabel(s)}, binaire ${s.binary} (${Math.round(s.bytes / 1024)} Ko, ${s.packets} paquets), texte ${s.text}, mots-clés ${s.hits}`);
+    const topics = [...presenceStats.topics.entries()]
+      .sort((a, b) => b[1].count - a[1].count).slice(0, 60)
+      .map(([name, t]) => cut(`  ${name} × ${t.count}  [${t.sample}]`, 200));
+    const samples = presenceStats.sockets.filter((s) => s.samples.length)
+      .flatMap((s) => [`  ${s.path} :`, ...s.samples.map((x) => cut(`    ${x}`))]);
+    const contacts = loadContacts().map((c) => {
+      const st = statusOf(c);
+      return `  ${c.name} (uid ${c.uid || '?'}) : ${st.label || 'aucune donnée'}`;
+    });
+    return [
+      `Facebook Online Contacts ${typeof GM_info !== 'undefined' ? GM_info.script.version : ''}`,
+      `Navigateur : ${navigator.userAgent}`,
+      `Page : ${location.pathname}`,
+      `Hook installé : ${presenceStats.hookedAt}, maintenant : ${new Date().toISOString()}`,
+      `WebSocket interceptés : ${presenceStats.sockets.length}`, ...sockets,
+      `Topics MQTT : ${presenceStats.topics.size}`, ...topics,
+      `Trames de présence : ${presenceStats.frames} (JSON ${presenceStats.formats.json}, zlib ${presenceStats.formats.zlib}, inconnu ${presenceStats.formats.unknown})`,
+      presenceStats.unknownSample ? `Exemple format inconnu : ${presenceStats.unknownSample}` : '',
+      `Mises à jour de présence : ${presenceStats.updates}, utilisateurs connus : ${presence.size}, dont en ligne : ${[...presence.values()].filter((s) => s.active).length}`,
+      `Extraits avec mots-clés de présence : ${presenceStats.snippets.length}`, ...presenceStats.snippets.map((x) => cut(`  ${x}`, 320)),
+      `Échantillons bruts (hors messagerie) :`, ...(samples.length ? samples : ['  aucun']),
+      presenceStats.errors.length ? `Erreurs :\n  ${presenceStats.errors.join('\n  ')}` : 'Erreurs : aucune',
+      `Contacts :`, ...(contacts.length ? contacts : ['  aucun']),
+    ].filter(Boolean).join('\n');
+  }
 
   function statusOf(contact) {
     const st = contact.uid && presence.get(contact.uid);
@@ -219,30 +463,43 @@
     renderPanel(true);
   }
 
-  // Les messages de présence utilisent l'identifiant numérique : on le résout
-  // à partir de la page de profil (requête same-origin avec les cookies).
-  const resolving = new Set();
-  async function resolveUid(contact) {
-    if (/^\d+$/.test(contact.id)) return contact.id;
-    const res = await fetch(`https://www.facebook.com/${encodeURIComponent(contact.id)}`, { credentials: 'include' });
-    const html = await res.text();
-    const m = html.match(/fb:\/\/profile\/(\d+)/) ||
-              html.match(/"profile_owner":\{"id":"(\d+)"/) ||
-              html.match(/"userVanity":"[^"]*","userID":"(\d+)"/);
-    return m ? m[1] : null;
+  // Page de profil (requête same-origin avec les cookies) : identifiant
+  // numérique et photo, pour les contacts absents de la synchro Messenger.
+  async function fetchProfileInfo(contact) {
+    const url = /^\d+$/.test(contact.id)
+      ? `https://www.facebook.com/profile.php?id=${contact.id}`
+      : `https://www.facebook.com/${encodeURIComponent(contact.id)}`;
+    const html = await (await fetch(url, { credentials: 'include' })).text();
+    const id = /^\d+$/.test(contact.id) ? contact.id : (
+      html.match(/fb:\/\/profile\/(\d+)/) ||
+      html.match(/"profile_owner":\{"id":"(\d+)"/) ||
+      html.match(/"userVanity":"[^"]*","userID":"(\d+)"/) || [])[1];
+    const pm = html.match(/"profilePicLarge":\{"uri":"([^"]+)"/) ||
+               html.match(/"profilePicNormal":\{"uri":"([^"]+)"/) ||
+               html.match(/"profilePic\d+":\{"uri":"([^"]+)"/) ||
+               html.match(/"profile_picture":\{"uri":"([^"]+)"/) ||
+               html.match(/<meta property="og:image" content="([^"]+)"/);
+    const pic = pm ? unescapeLs(pm[1]).replace(/&amp;/g, '&') : null;
+    return { uid: id || null, pic };
   }
 
+  const resolving = new Set();
   function ensureUids() {
     const list = loadContacts();
     for (const c of list) {
-      if (c.uid || resolving.has(c.id)) continue;
+      if ((c.uid && c.pic) || resolving.has(c.id)) continue;
+      if (c.uid && lsContacts.has(c.uid)) continue;
       resolving.add(c.id);
-      resolveUid(c).then((uid) => {
-        if (!uid) { log('ID numérique introuvable pour', c.id); return; }
+      fetchProfileInfo(c).then(({ uid, pic }) => {
+        if (!uid) log('ID numérique introuvable pour', c.id);
         const fresh = loadContacts();
         const target = fresh.find((x) => x.id === c.id);
-        if (target) { target.uid = uid; saveContacts(fresh); renderPanel(true); }
-      }).catch((err) => log('Résolution', c.id, err));
+        if (!target) return;
+        let changed = false;
+        if (uid && !target.uid) { target.uid = uid; changed = true; }
+        if (pic && !target.pic) { target.pic = pic; changed = true; }
+        if (changed) { saveContacts(fresh); applyLsContacts(); renderPanel(true); }
+      }).catch((err) => log('Profil', c.id, err));
     }
   }
 
@@ -361,8 +618,16 @@
       const img = document.createElement('img');
       img.className = 'foc-avatar';
       img.loading = 'lazy';
-      img.src = `https://graph.facebook.com/${encodeURIComponent(c.id)}/picture?type=square`;
-      img.onerror = () => { img.removeAttribute('src'); };
+      const picUrl = (c.uid && lsContacts.get(c.uid)?.pic) || c.pic;
+      if (picUrl) img.src = picUrl;
+      img.alt = '';
+      img.onerror = () => {
+        img.removeAttribute('src');
+        // Lien expiré : on l'oublie pour en récupérer un nouveau.
+        const fresh = loadContacts();
+        const t = fresh.find((x) => x.id === c.id);
+        if (t && t.pic === picUrl) { delete t.pic; saveContacts(fresh); resolving.delete(c.id); }
+      };
 
       const pic = document.createElement('span');
       pic.className = 'foc-pic';
@@ -417,14 +682,15 @@
     if (confirm('Supprimer tous les contacts enregistrés ?')) { saveContacts([]); renderPanel(true); }
   });
 
-  GM_registerMenuCommand('Diagnostic statut en ligne', () => {
-    const lines = loadContacts().map((c) => {
-      const st = statusOf(c);
-      return `${c.name} (uid ${c.uid || '?'}) : ${st.label || 'aucune donnée'}`;
-    });
-    alert(`Connexions Messenger interceptées : ${presenceStats.sockets}\n` +
-      `Trames de présence : ${presenceStats.frames}, mises à jour : ${presenceStats.updates}\n` +
-      `Utilisateurs connus : ${presence.size}\n\n${lines.join('\n') || 'Aucun contact.'}`);
+  GM_registerMenuCommand(`Mode debug : ${CONFIG.debug ? 'désactiver' : 'activer'}`, () => {
+    GM_setValue('foc_debug', !CONFIG.debug);
+    alert(`Mode debug ${CONFIG.debug ? 'désactivé' : 'activé'}. Rechargez la page.`);
+  });
+  GM_registerMenuCommand('Diagnostic statut en ligne (copier)', () => {
+    const report = presenceReport();
+    console.log('[FOC]\n' + report);
+    try { GM_setClipboard(report, 'text'); } catch { /* presse-papiers indisponible */ }
+    alert(report + '\n\n(Rapport copié dans le presse-papiers et affiché dans la console.)');
   });
 
   function start() {
